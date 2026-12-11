@@ -1,0 +1,14 @@
+# Build artifacts
+*.log
+
+# Runtime state
+profiles.conf
+machine-id
+.webpass
+data/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
