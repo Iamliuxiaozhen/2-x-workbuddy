@@ -158,9 +158,15 @@ mkdir -p "${PROFILE_DIR}/data"
 #   unique -> accounts, and the host, cannot decrypt each other's keys
 MID_FILE="${PROFILE_DIR}/machine-id"
 if [[ ! -s "${MID_FILE}" ]]; then
-  random_hex > "${MID_FILE}"
-  chmod 644 "${MID_FILE}"
+  # Write via a temp file: a failed redirect leaves a missing or empty file,
+  # and Docker reports that much later as a confusing "not a directory" mount
+  # error. Fail here instead, where the cause is obvious.
+  tmp_mid="${MID_FILE}.tmp.$$"
+  random_hex > "${tmp_mid}" || die "could not write ${tmp_mid}"
+  chmod 644 "${tmp_mid}"
+  mv -f "${tmp_mid}" "${MID_FILE}" || die "could not create ${MID_FILE}"
 fi
+[[ -s "${MID_FILE}" ]] || die "${MID_FILE} is empty; delete it and retry"
 
 PASS_FILE="${PROFILE_DIR}/.webpass"
 if [[ -n "${VNC_PASSWORD:-}" ]]; then
