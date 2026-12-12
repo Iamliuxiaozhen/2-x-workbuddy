@@ -1,0 +1,101 @@
+name: Build check
+
+# Runs on every pull request and on every push to main. This is the gate that
+# answers one question: would this change break the image or the scripts?
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A newer commit on the same branch makes an older run pointless. Cancel it
+# rather than paying for both.
+concurrency:
+  group: build-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: |
+          for f in scripts/*.sh; do
+            printf '%-32s' "$f"
+            bash -n "$f"
+            echo ok
+          done
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck -S warning scripts/*.sh
+
+  dockerfile:
+    name: Dockerfile lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          # DL3008 (pin apt versions) is not practical for a base image that
+          # tracks a distro; DL3059 (merge RUN layers) does not apply since the
+          # layers are already grouped by role.
+          ignore: DL3008,DL3059
+
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Build only, never push. The image deliberately does not bundle the
+      # WorkBuddy application itself -- it is bind-mounted at runtime -- so a
+      # build here needs nothing beyond the base image.
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          # Load so the smoke test below can actually run the result.
+          load: true
+          tags: x-workbuddy:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        run: |
+          set -euo pipefail
+          # Every one of these was a real failure at some point; see
+          # docs/PITFALLS.md. Asserting them here stops a regression from
+          # reaching a release.
+          echo "entrypoint exists and is executable"
+          docker run --rm --entrypoint sh x-workbuddy:ci -c \
+            'test -x /usr/local/bin/wbstart.sh'
+
+          echo "graphics stack present (missing libegl1 => no window, healthy log)"
+          docker run --rm --entrypoint sh x-workbuddy:ci -c \
+            'ldconfig -p | grep -q "libEGL.so.1"'
+
+          echo "display stack present"
+          docker run --rm --entrypoint sh x-workbuddy:ci -c \
+            'for b in Xvfb x11vnc websockify openbox autocutsel xclip; do
+               command -v $b >/dev/null || { echo "missing: $b"; exit 1; }
+             done'
+
+          echo "noVNC web root present"
+          docker run --rm --entrypoint sh x-workbuddy:ci -c \
+            'test -f /usr/share/novnc/vnc.html'
+
+          echo "the proprietary app is NOT baked into the image"
+          docker run --rm --entrypoint sh x-workbuddy:ci -c \
+            'test ! -e /opt/WorkBuddy'
