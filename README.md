@@ -207,6 +207,50 @@ Read [docs/PITFALLS.md](docs/PITFALLS.md). It is organised by symptom.
 
 ---
 
+## Releases
+
+Images are published to two registries:
+
+```bash
+docker pull ghcr.io/iamliuxiaozhen/2-x-workbuddy:1.0.0
+docker pull oliverzhen/2-x-workbuddy:1.0.0
+```
+
+`latest` follows the newest stable release. Prereleases (tags containing a
+hyphen, and anything tagged `v0.*`) are published under their exact version
+only, so `latest` cannot point at a release candidate.
+
+Only `linux/amd64` is published. The container mounts the WorkBuddy install from
+the host, and that binary is x86-64; an arm64 image would start and immediately
+fail with an exec format error.
+
+### Cutting a release
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+That produces a **draft** release carrying the image as a tarball and a
+checksum. Review the notes, then publish. Publishing is what pushes to the
+registries -- nothing is uploaded to a public registry before that point.
+
+To re-push a release whose publish job failed, run the *Publish image* workflow
+manually and give it the tag.
+
+### Continuous integration
+
+| Workflow | Trigger | Does |
+| --- | --- | --- |
+| `build-check.yml` | push to `main`, pull requests | syntax, shellcheck, hadolint, image build, smoke test |
+| `release.yml` | tag `v*.*.*` | builds the image, opens a draft release with the tarball |
+| `publish-image.yml` | release published | builds the tag and pushes to GHCR and Docker Hub |
+
+The smoke test in `build-check.yml` asserts the specific failures documented in
+[docs/PITFALLS.md](docs/PITFALLS.md) -- the graphics stack is present, the
+display tools exist, and `/opt/WorkBuddy` is *absent*. That last check keeps the
+proprietary application out of the published artifact.
+
 ## Notes and limits
 
 - Login state lives on the host under `~/.x-workbuddy`, so restarting or

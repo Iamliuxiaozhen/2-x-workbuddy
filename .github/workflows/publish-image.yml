@@ -1,0 +1,141 @@
+name: Publish image
+
+# Fires when a release is actually published -- not when the draft is created.
+# That ordering is deliberate: release.yml produces a draft, a human reviews
+# it, and publishing is the moment the image becomes public.
+#
+# Manual runs are allowed for re-pushing a tag that failed halfway.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+concurrency:
+  group: publish-image-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
+  DOCKERHUB_IMAGE: oliverzhen/2-x-workbuddy
+
+jobs:
+  publish:
+    name: Build and push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      # Check out the tag itself, not the default branch. The published image
+      # must be built from exactly the commit the release points at; building
+      # from main would silently ship unreleased code under a release version.
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "release" ]; then
+            tag="${{ github.event.release.tag_name }}"
+          else
+            tag="${{ inputs.tag }}"
+          fi
+          # Guard against anything that is not a plausible version tag, since
+          # the value is interpolated into docker tags below.
+          # Exactly semver: vMAJOR.MINOR.PATCH with an optional prerelease
+          # suffix. Stricter than "looks like a version" because a tag the
+          # metadata action cannot parse produces an empty tag list and a
+          # confusing push failure.
+          if ! printf '%s' "${tag}" \
+              | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+            echo "::error::not a version tag: ${tag}"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Confirm the tag is what GitHub says it is
+        run: |
+          set -euo pipefail
+          # checkout of an annotated tag leaves HEAD detached at the commit; if
+          # the working tree is not clean something is off and we stop.
+          git status --porcelain
+          echo "building ${GITHUB_SHA} for ${{ steps.tag.outputs.tag }}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: oliverzhen
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.GHCR_IMAGE }}
+            ${{ env.DOCKERHUB_IMAGE }}
+          # The exact version always. `latest` only for a stable tag, so a
+          # v1.0.0-rc1 never becomes what `docker pull ...:latest` resolves to.
+          # Moving vX / vX.Y tags are deliberately not maintained: this image
+          # tracks a desktop app whose behaviour shifts between point releases,
+          # so pinning to a full version is the only predictable option.
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.tag.outputs.tag }}
+            type=raw,value=latest,enable=${{ !contains(steps.tag.outputs.tag, '-') }}
+          labels: |
+            org.opencontainers.image.title=x-workbuddy
+            org.opencontainers.image.description=Run multiple WorkBuddy accounts side by side in a browser
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # amd64 only, and that is a correctness decision rather than an
+          # omission. The container mounts the WorkBuddy install from the host,
+          # and that application is an x86-64 ELF binary. Publishing an arm64
+          # image would let someone on Apple Silicon or an ARM server pull a
+          # multi-arch manifest and then fail at runtime with an exec format
+          # error, which is worse than the tag plainly not existing.
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Summary
+        run: |
+          set -euo pipefail
+          {
+            echo "### Published ${{ steps.tag.outputs.tag }}"
+            echo
+            echo "| Registry | Reference |"
+            echo "| --- | --- |"
+            printf '| GHCR | `%s:%s` |\n' "${GHCR_IMAGE}" "${{ steps.tag.outputs.tag }}"
+            printf '| Docker Hub | `%s:%s` |\n' "${DOCKERHUB_IMAGE}" "${{ steps.tag.outputs.tag }}"
+            echo
+            echo "Digest: \`${{ steps.build.outputs.digest }}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -1,0 +1,129 @@
+name: Release
+
+# Creates a draft release when a version tag is pushed. The draft is the staging
+# area: review the notes, then publish. Publishing is what triggers the image
+# push (see publish-image.yml), so nothing reaches a registry by accident.
+#
+#   git tag v1.0.0 && git push origin v1.0.0
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Draft release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image at the tagged commit
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          # No push. The image is attached to the release as a tarball so that
+          # the artifact matches the tag exactly, bytes and all.
+          push: false
+          load: true
+          tags: x-workbuddy:${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify the built image before packaging
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh "x-workbuddy:${GITHUB_REF_NAME}" -c '
+            command -v Xvfb >/dev/null &&
+            command -v websockify >/dev/null &&
+            test -f /usr/share/novnc/vnc.html &&
+            ldconfig -p | grep -q "libEGL.so.1" &&
+            test ! -e /opt/WorkBuddy
+          '
+
+      # gzip -1 rather than -9: the image is already compressed layers, so the
+      # higher levels buy a few percent for a lot of CPU. Measured ~364 MB.
+      - name: Package image tarball
+        run: |
+          set -euo pipefail
+          out="x-workbuddy-${GITHUB_REF_NAME}-image.tar.gz"
+          docker save "x-workbuddy:${GITHUB_REF_NAME}" | gzip -1 > "${out}"
+          ls -lh "${out}"
+          # Keep well clear of GitHub's 2 GiB per-asset limit.
+          size=$(stat -c %s "${out}")
+          if [ "${size}" -gt 2000000000 ]; then
+            echo "::error::asset is ${size} bytes, over the 2 GB limit"
+            exit 1
+          fi
+          echo "ASSET=${out}" >> "${GITHUB_ENV}"
+
+      - name: Checksum
+        run: |
+          set -euo pipefail
+          sha256sum "${ASSET}" > "${ASSET}.sha256"
+          cat "${ASSET}.sha256"
+
+      - name: Resolve lowercase repo slug
+        run: echo "REPO_LOWER=${GITHUB_REPOSITORY,,}" >> "${GITHUB_ENV}"
+
+      - name: Write install notes
+        run: |
+          set -euo pipefail
+          # Built with printf rather than a heredoc: heredoc bodies cannot be
+          # indented below the enclosing `run: |` block, and dedenting them
+          # breaks YAML parsing. printf sidesteps the whole problem.
+          {
+            printf 'Container image for %s.\n\n' "${GITHUB_REF_NAME}"
+            printf 'The image does not contain WorkBuddy itself. It is mounted from the\n'
+            printf 'host at runtime, so you still need a local install at `/opt/WorkBuddy`\n'
+            printf '(override with `WORKBUDDY_INSTALL_DIR`).\n\n'
+            printf '## Verify the download\n\n'
+            printf '```bash\n'
+            printf 'sha256sum -c %s.sha256\n' "${ASSET}"
+            printf '```\n\n'
+            printf '## Load the image\n\n'
+            printf '```bash\n'
+            printf 'gunzip -c %s | docker load\n' "${ASSET}"
+            printf 'docker tag %s x-workbuddy:latest\n' "${GITHUB_REF_NAME}"
+            printf '```\n\n'
+            printf '## Run it\n\n'
+            printf '```bash\n'
+            printf './scripts/workbuddy-web.sh acct2\n'
+            printf '```\n\n'
+            printf '## Or pull from a registry\n\n'
+            printf '```bash\n'
+            printf 'docker pull ghcr.io/%s:%s\n' "${REPO_LOWER}" "${GITHUB_REF_NAME}"
+            printf 'docker pull oliverzhen/2-x-workbuddy:%s\n' "${GITHUB_REF_NAME}"
+            printf '```\n'
+          } > NOTES.md
+          cat NOTES.md
+
+      # A v0.x tag marks the project as not yet stable; the release is still a
+      # draft, this only decides what it looks like once published.
+      - name: Decide prerelease flag
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF_NAME}" in
+            v0.*) echo "PRERELEASE=true"  >> "${GITHUB_ENV}" ;;
+            *)    echo "PRERELEASE=false" >> "${GITHUB_ENV}" ;;
+          esac
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          # Draft on purpose: a human reviews the notes and publishes, and only
+          # publishing triggers the registry push.
+          draft: true
+          prerelease: ${{ env.PRERELEASE == 'true' }}
+          generate_release_notes: true
+          body_path: NOTES.md
+          files: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
