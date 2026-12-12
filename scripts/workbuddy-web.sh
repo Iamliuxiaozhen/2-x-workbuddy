@@ -46,8 +46,13 @@ random_password() {
 }
 
 port_in_use() {
-  local port="$1"
-  ss -tln 2>/dev/null | awk '{print $4}' | grep -q ":${port}$"
+  local port="$1" listeners
+  # Capture first, then match. Under `set -o pipefail`, `grep -q` closing the
+  # pipe early can kill the upstream command with SIGPIPE and report failure
+  # even when the pattern matched -- an intermittent bug that is very hard to
+  # reproduce. Feeding grep from a variable avoids the pipeline entirely.
+  listeners=$(ss -tln 2>/dev/null | awk '{print $4}') || return 1
+  grep -q ":${port}$" <<< "${listeners}"
 }
 
 # --- subcommands -----------------------------------------------------------
@@ -81,7 +86,10 @@ CONTAINER="xwb-${PROFILE}"
 PROFILE_DIR="${BASE_DIR}/${PROFILE}"
 
 container_running() {
-  docker inspect -f '{{.State.Running}}' "${CONTAINER}" 2>/dev/null | grep -q true
+  local state
+  # Same pipefail/SIGPIPE caveat as port_in_use above.
+  state=$(docker inspect -f '{{.State.Running}}' "${CONTAINER}" 2>/dev/null) || return 1
+  [[ "${state}" == "true" ]]
 }
 
 # --- clipboard -------------------------------------------------------------
